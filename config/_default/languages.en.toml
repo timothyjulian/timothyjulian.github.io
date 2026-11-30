@@ -15,8 +15,8 @@ title = "Timothy Julian"
 [params.author]
   name = "Timothy Julian"
   image = "img/avatar2.jpg"
-  headline = "Back End Software Development Engineer"
-  bio = "Back End Software Development Engineer" 
+  headline = "Senior Backend Engineer"
+  bio = "Senior Backend Engineer"
     links = [
   #   { email = "mailto:hello@your_domain.com" },
   #   { link = "https://link-to-some-website.com/" },
