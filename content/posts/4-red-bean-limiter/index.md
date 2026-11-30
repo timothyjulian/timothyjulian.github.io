@@ -2,34 +2,44 @@
 title: "Dynamic rate limiting in Spring Boot with RedBeanLimiter 🫘"
 date: 2026-12-01T00:34:00+07:00
 draft: false
-description: "Build a rate limiter around a Spring bean that supplies quotas at runtime, then test how Redis enforces them across two application instances."
-summary: "I wanted a Spring bean to decide how many calls a reader gets. Here’s how I built RedBeanLimiter and what happened when two copies of a catalog shared one Redis counter."
+description: "Follow a catalog request through a Spring quota bean and a Redis counter, then run two copies of the app to see which one rejects the fourth call."
+summary: "If Robin has used three requests and I raise the limit to four, how many calls are left? I built RedBeanLimiter to get the same answer from either copy of a Spring Boot app."
 slug: "red-bean-limiter"
 tags: ["java", "redis", "system design"]
 ---
 
 ## 🌱 Background {#background}
 
-I wanted to build a rate limiter where a **Spring bean could decide the quota on each call**. Say my catalog lets Robin make three requests every ten seconds. If that allowance goes up to four while the app is running, I want Robin to get one more request right away. I also want to reuse the same limiter in a service that looks up a customer’s plan in a database.
+I wanted to change a rate limit while my Spring Boot app was running. Take a reader named Robin who’s allowed three catalog requests in ten seconds. Robin uses all three, then I raise the limit to four. There should be **one** request left. A Spring bean can look up the current allowance on each call, so that’s where I put the rule.
 
-Then there’s the second copy of the catalog. If each instance keeps its own counter, Robin can alternate between them and get six requests through. That’s why I put the rule in a Spring bean and the shared counter in Redis. 🫘
+Now put two copies of the catalog behind a load balancer. If each copy keeps its own count, Robin can get six requests through by hitting both. I put the counter in Redis so that both copies agree on how many calls Robin has used.
 
 ---
 
 ## 🧩 Design {#who-shares-a-quota}
 
-I used two annotations because the catalog has two different rules.
+Follow Robin’s `GET /catalog` request. In the demo, the header `X-Demo-Reader: robin` tells the app who’s asking. Before the controller can return any products, Spring routes the method call through the limiter. The limiter asks the catalog’s quota bean which Redis key belongs to Robin and how many calls that key gets in the current window.
 
-- **`@RateLimit`** fits the featured shelf. Everyone shares two calls to `/catalog/featured` every ten seconds. The permit count and window can live on the method or in a named configuration entry.
-- **`@DynamicRateLimit`** fits the main catalog. Robin and Sam have separate allowances. The annotation names a Spring bean that supplies the Redis key, permit count, window length, and time unit whenever someone calls the method.
+{{< mermaid >}}
+%%{init: {"flowchart": {"nodeSpacing": 18, "rankSpacing": 26}}}%%
+flowchart TD
+    accTitle: How one catalog request gets a permit
+    accDescr: The Spring proxy intercepts Robin's catalog request. The limiter asks the Spring quota bean for Robin's key, three permits and a ten-second window, then asks Redis to take one permit. Redis counts an admitted call and the catalog returns HTTP 200. If the quota is spent, Redis returns the wait and the HTTP handler sends 429 with Retry-After.
+    request["Robin requests /catalog"] --> proxy["Spring proxy calls the limiter"]
+    proxy -->|Look up quota| bean["Spring quota bean"]
+    bean -->|"Robin's key · 3 calls · 10 s"| acquire["Limiter asks for one permit"]
+    acquire --> counter{"Redis counter<br/>below limit?"}
+    counter -->|Yes| allowed["Redis counts the call<br/>Catalog returns 200"]
+    counter -->|No| blocked["Redis returns time left<br/>Handler sends 429<br/>with Retry-After"]
+{{< /mermaid >}}
 
-Both routes use a fixed window that starts with the first admitted call for a key. If both instances compute the same key for Robin, switching ports spends another permit from the same allowance. Sam gets a separate counter.
+A *permit* lets the controller method run once. When Redis grants it, Robin gets the product list. When the counter is full, the limiter throws `RateLimitExceededException` before the method runs. The catalog’s HTTP handler sends `429 Too Many Requests` and rounds the remaining wait up to whole seconds for the `Retry-After` header.
 
 ---
 
 ## ⚙️ Implementation details {#how-redis-decides-who-gets-the-last-call}
 
-Here’s the catalog endpoint. Its only job once a request is admitted is to return the list of products.
+The catalog method names the bean to ask. The string `"catalog"` is passed to that bean so it can look up this endpoint’s settings.
 
 ```java
 @GetMapping("/catalog")
@@ -39,7 +49,7 @@ public List<String> catalog(@RequestHeader("X-Demo-Reader") String reader) {
 }
 ```
 
-Before the controller runs, Spring’s proxy calls the rate-limiting aspect. The aspect fetches the bean named in the annotation and passes `"catalog"` to these four methods. [Rate-limiting aspect](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/starter/src/main/java/io/github/timothyjulian/redbeanlimiter/autoconfigure/RateLimitAspect.java)
+The part that wraps the method call is a Spring *aspect*. It looks up the bean each time the method is called. These are the four values it reads before contacting Redis. [Rate-limiting aspect](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/starter/src/main/java/io/github/timothyjulian/redbeanlimiter/autoconfigure/RateLimitAspect.java)
 
 ```java
 var source = beans.getBean(rule.source());
@@ -49,32 +59,23 @@ window = source.getWindow(sourceContext);
 unit = source.getTimeUnit(sourceContext);
 ```
 
-The catalog source is a `@Component` that implements `DynamicRateLimitSourceData`. It builds the key from the application prefix, the context, and the reader ID in the demo header. Here’s the part that decides how many calls Robin gets.
+In the demo, `getKey` combines the app prefix, `catalog`, and the encoded reader ID. Both copies produce the same key for Robin. A second reader, Sam, gets a different one. The bean also reads `catalog.quota.permits` and `catalog.quota.window` from Spring’s environment, falling back to the values under `redbeanlimiter.policies.catalog`. A service with customer plans could look up the allowance in a database here. The Redis code would work the same way. [Catalog source bean](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/example/src/main/java/io/github/timothyjulian/redbeanlimiter/example/CatalogRateLimitSourceData.java)
 
-```java
-@Override
-public long getLimit(String sourceContext) {
-    return quotaProperty(sourceContext, "permits", Long.class);
-}
-```
+On Robin’s first call, a Lua script creates the Redis counter at one and sets it to expire in ten seconds. On later calls the script checks the count and increments it if there’s room. Running both operations in one script matters when two instances try to take the last permit at the same time. Redis finishes one check and update before starting the other. A rejected call gets back the milliseconds left on the key. [Redis script](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/starter/src/main/resources/redbeanlimiter/acquire.lua)
 
-For `"catalog"`, that helper reads `catalog.quota.permits` from the Spring environment and falls back to `redbeanlimiter.policies.catalog.permits`. It looks up the window the same way. Reading the allowance on each call means the app can change it while Robin’s counter is still active. [Catalog source bean](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/example/src/main/java/io/github/timothyjulian/redbeanlimiter/example/CatalogRateLimitSourceData.java)
-
-Redis runs the counter check and update in one Lua script. Robin’s first call creates the key with a ten-second expiration. Each later admission increments it and keeps that expiration. If two instances race for the last permit, only one gets it. For the rejected call, the script returns the milliseconds left on the key. The starter throws `RateLimitExceededException`, and the catalog’s exception handler rounds the wait up to whole seconds for the HTTP `429` response’s `Retry-After` header. [Redis script](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/starter/src/main/resources/redbeanlimiter/acquire.lua)
-
-A fixed window allows a short burst around its boundary. Robin could spend the last two permits just before the key expires and another three just after. Changing the window length takes effect the next time Redis creates the key.
+That expiration makes this a **fixed window**. A request eight seconds after the first leaves about two seconds on the clock. Changing the permit count takes effect on the next call. Changing the duration takes effect when the next window starts. Robin can use the last two permits just before expiry and another three just after, so a short burst at the boundary is possible.
 
 ---
 
 ## 🧪 Testing {#try-the-fourth-request}
 
-The fourth request is the interesting one. I wanted it to land on an instance that had only seen Robin once before. You can reproduce the test with JDK 25, Maven 3.6.3 or newer, and Redis on `127.0.0.1:6379`. If you need a local Redis, start one in a separate terminal.
+One running instance would hide the counting mistake I was looking for. To test it, run two copies against the same Redis server and alternate requests between their ports. You’ll need JDK 25, Maven 3.6.3 or newer, and Redis on `127.0.0.1:6379`. If you need a local Redis for the test, leave this running in its own terminal.
 
 ```sh
 docker run --rm -p 127.0.0.1:6379:6379 redis:7.4-alpine
 ```
 
-With Redis running, build the tagged example.
+Build the tagged example and run its Redis integration tests.
 
 ```sh
 git clone --branch v0.1.0 --depth 1 https://github.com/timothyjulian/RedBeanLimiter.git
@@ -82,7 +83,7 @@ cd RedBeanLimiter
 mvn verify "-Dredbean.test.redis-port=6379"
 ```
 
-From the repository root, start the catalog in two terminals. Leave both running.
+From the repository root, start one catalog per terminal. The port is the only setting that differs between them.
 
 ```sh
 # First terminal
@@ -94,7 +95,7 @@ java -jar example/target/redbeanlimiter-example-0.1.0.jar --server.port=8080
 java -jar example/target/redbeanlimiter-example-0.1.0.jar --server.port=8081
 ```
 
-Once both instances are ready, run this Bash loop. It alternates ports and prints the HTTP status for each request.
+Once both have started, send four requests close together with this Bash loop. Keep the reader header the same so that only the destination changes.
 
 ```sh
 for port in 8080 8081 8080 8081; do
@@ -107,7 +108,7 @@ done
 
 ## 📊 Result {#result}
 
-With a fresh ten-second window, Robin gets three successful calls **in total** across the two ports.
+Starting with a fresh counter for Robin, the loop prints the port followed by the HTTP status.
 
 ```text
 8080 200
@@ -116,17 +117,17 @@ With a fresh ten-second window, Robin gets three successful calls **in total** a
 8081 429
 ```
 
-- 🛑 **Robin has to wait.** Port 8081 rejects the fourth call and sends `Retry-After`. Sam can still get `200` from that same instance during Robin’s wait.
-- 🎛️ **The rule can change mid-window.** The integration test raises the limit from three to four on the second instance. Robin’s next call there succeeds, and the one after it gets `429`. The three permits already spent still count. [Two-instance catalog test](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/example/src/test/java/io/github/timothyjulian/redbeanlimiter/example/CatalogExampleTest.java)
-- 🏁 **The last permit goes to one caller.** In the concurrency test, two Redis clients submitted 32 calls against a quota of seven. Seven got through and 25 received a retry duration. [Redis concurrency test](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/starter/src/test/java/io/github/timothyjulian/redbeanlimiter/autoconfigure/RedisFixedWindowTest.java)
+Look at the last line. The instance on port 8081 has seen Robin only once before this request. It still sends `429` because the two calls on port 8080 used the rest of Robin’s allowance. Change the reader header to `sam` and that same instance can serve the catalog immediately.
 
-The v0.1.0 release run passed all 26 tests, including both catalog integration tests. [Release test run](https://github.com/timothyjulian/RedBeanLimiter/actions/runs/46473588086)
+What about raising the limit while Robin waits? The catalog integration test does exactly that. It changes the second instance’s allowance from three to four and sends Robin back to that instance. The next call succeeds. The one after it gets `429`. Robin got the **one extra call** I wanted at the start. [Two-instance catalog test](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/example/src/test/java/io/github/timothyjulian/redbeanlimiter/example/CatalogExampleTest.java)
+
+The release also tested something the loop can’t show. Two Redis clients made 32 calls from a pool of eight threads, racing for seven permits. Seven calls got through and the other 25 got a wait time. That check was one of the 26 tests that passed for v0.1.0. [Concurrency test](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/starter/src/test/java/io/github/timothyjulian/redbeanlimiter/autoconfigure/RedisFixedWindowTest.java) · [Release test run](https://github.com/timothyjulian/RedBeanLimiter/actions/runs/46473588086)
 
 ---
 
 ## 🛠️ Use it in your own app {#using-the-starter-in-your-own-app}
 
-Version 0.1.0 targets Spring Boot 4.1.3 on JDK 25. Set up GitHub Packages authentication, add the starter to your `pom.xml`, and point `spring.data.redis.host` and `spring.data.redis.port` at your Redis server. [Maven repository and authentication settings](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/README.md#install-from-github-packages)
+If you’re using Spring Boot 4.1.3 on JDK 25, add the v0.1.0 starter to your `pom.xml`. It’s published to GitHub Packages, which requires authentication for Maven downloads. The installation guide has the repository URL and the matching `settings.xml` entry. [Maven installation guide](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/README.md#install-from-github-packages)
 
 ```xml
 <dependency>
@@ -136,10 +137,13 @@ Version 0.1.0 targets Spring Boot 4.1.3 on JDK 25. Set up GitHub Packages authen
 </dependency>
 ```
 
-For a dynamic rule, implement `DynamicRateLimitSourceData`, register it with `@Component`, and name it in `@DynamicRateLimit` on a public Spring bean method, just like the catalog does. In an authenticated app, build the key from the signed-in user or tenant. Call the method through its Spring proxy. A call such as `this.catalog(reader)` inside the same bean bypasses the check.
+Point each instance at the same Redis server with `spring.data.redis.host` and `spring.data.redis.port`. Then choose where your rule belongs.
 
-For a fixed rule, `@RateLimit(value = "catalog", key = "#p0", permits = 3, window = "10s")` gives each reader ID passed as the first argument its own quota. You can also move the numbers to `redbeanlimiter.policies.catalog.permits` and `redbeanlimiter.policies.catalog.window` and use `@RateLimit(value = "catalog", key = "#p0")`.
+- **If the allowance comes from your app**, implement `DynamicRateLimitSourceData` as a Spring `@Component` and name it in `@DynamicRateLimit`, as the catalog does. Use the signed-in user or tenant ID for the key. The demo header makes the example easy to run, but a real caller could change it on every request.
+- **If the rule is fixed**, the annotation can hold the numbers. The example’s `/catalog/featured` endpoint uses `@RateLimit(value = "featured", permits = 2, window = "10s")` to share two calls across all readers. A named rule such as `@RateLimit("search")` reads `permits` and `window` from `redbeanlimiter.policies.search` instead. Add `key = "#p0"` to either form when the first argument is a reader ID and each reader needs a separate allowance.
 
-One behavior is worth knowing before you pick a rule. During a Redis outage, `@RateLimit` propagates the error. With `@DynamicRateLimit`, a Redis failure or an ordinary exception fetching the quota logs a warning and lets the method run. An interrupted lookup or an invalid value such as a blank key stops the call. [Failure behavior in v0.1.0](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/README.md#how-enforcement-works)
+Put either annotation on a public method and call it through an injected Spring bean. A call like `this.catalog(reader)` inside the same bean skips the proxy where the check happens.
 
-You’ll find the starter and the runnable catalog together on GitHub. 🫘 [RedBeanLimiter](https://github.com/timothyjulian/RedBeanLimiter)
+There’s one practical difference when Redis is down. With `@DynamicRateLimit`, the limiter logs the Redis failure and lets the catalog serve the request. It does the same for an ordinary exception from the quota bean. An interrupted lookup or an invalid quota, such as a blank key, stops the call. With `@RateLimit`, the Redis error reaches the caller. [Failure behavior in v0.1.0](https://github.com/timothyjulian/RedBeanLimiter/blob/v0.1.0/README.md#how-enforcement-works)
+
+The controller, quota bean, and HTTP handler are all in the runnable example. 🫘 [Browse the v0.1.0 catalog](https://github.com/timothyjulian/RedBeanLimiter/tree/v0.1.0/example)
